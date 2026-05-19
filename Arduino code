@@ -1,0 +1,664 @@
+// HIGHLAND CRICKET SCOREBOARD - ESP32 HUB75 DRIVER
+// ============================================================================
+// VERSION: 3.4 (Snake Layout, Stability Fixes, GET Login Fix, Scoring Logic Fixes, 90° ROTATION FIX)
+
+#include <PxMatrix.h>
+#include <Adafruit_GFX.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <vector>
+
+// ============================================================================
+// 1. HARDWARE PIN CONFIGURATION
+// ============================================================================
+#define P_LAT 22    // Latch (row select)
+#define P_A 19      // Address A
+#define P_B 23      // Address B
+#define P_C 18      // Address C
+#define P_D 5       // Address D
+#define P_E 15      // Address E (for larger panels)
+#define P_OE 2      // Output Enable
+
+// ============================================================================
+// 2. DISPLAY CONFIGURATION
+// ============================================================================
+PxMATRIX display(480, 16, P_LAT, P_OE, P_A, P_B, P_C);
+GFXcanvas16 digitCanvas(16, 32);
+
+// ============================================================================
+// 3. STATE VARIABLES - CRICKET SCORES
+// ============================================================================
+int bA = 0;       
+int bB = 0;       
+int tot = 0;      
+int wkt = 0;      
+int ovr = 0;      
+int tar = 0;      
+
+uint8_t brightness = 150;  
+bool refreshNeeded = true; 
+
+// ============================================================================
+// 4. DIAGNOSTIC FLAGS
+// ============================================================================
+bool isLampTest = false;       
+bool isSinglePanelTest = false; 
+int singlePanelValue = 0;      
+
+// ============================================================================
+// 5. WIFI & WEB SERVER CONFIGURATION
+// ============================================================================
+const char* WIFI_SSID = "scoreboard";         
+const char* WIFI_PASSWORD = "cricket1234";    
+const char* WIFI_IP = "192.168.4.1";          
+const int WIFI_PORT = 80;                     
+
+WebServer server(WIFI_PORT);  
+
+// ============================================================================
+// 6. AUTHENTICATION - SINGLE USER MODE
+// ============================================================================
+String authenticatedClientIP = "";  
+bool isUserLoggedIn = false;        
+Preferences preferences;
+
+// ============================================================================
+// 8. 7-SEGMENT DIGIT BITMASKS
+// ============================================================================
+const uint8_t SEGMENT_MASKS[10] = {
+  0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F
+};
+
+const struct {
+  uint8_t x, y, w, h;
+} SEGMENT_RECTS[7] = {
+  {0, 0, 16, 4},      // A
+  {12, 0, 4, 16},     // B
+  {12, 16, 4, 16},    // C
+  {0, 28, 16, 4},     // D
+  {0, 16, 4, 16},     // E
+  {0, 0, 4, 16},      // F
+  {0, 14, 16, 4}      // G
+};
+
+uint16_t COLOR_WHITE = 0xFFFF;    
+uint16_t COLOR_BLACK = 0x0000;    
+
+// ============================================================================
+// SECTION A: MEMORY & PERSISTENCE FUNCTIONS
+// ============================================================================
+void initStorage() {
+  preferences.begin("cricket", false);  
+  bA = preferences.getInt("bA", 0);
+  bB = preferences.getInt("bB", 0);
+  tot = preferences.getInt("tot", 0);
+  wkt = preferences.getInt("wkt", 0);
+  ovr = preferences.getInt("ovr", 0);
+  tar = preferences.getInt("tar", 0);
+  brightness = preferences.getUChar("brightness", 150);
+}
+
+void saveAllScores() {
+  preferences.putInt("bA", bA);
+  preferences.putInt("bB", bB);
+  preferences.putInt("tot", tot);
+  preferences.putInt("wkt", wkt);
+  preferences.putInt("ovr", ovr);
+  preferences.putInt("tar", tar);
+  preferences.putUChar("brightness", brightness);
+}
+
+// ============================================================================
+// SECTION B: COLOR & UTILITY FUNCTIONS
+// ============================================================================
+int constrainScore(int value, int minVal, int maxVal) {
+  if (value < minVal) return minVal;
+  if (value > maxVal) return maxVal;
+  return value;
+}
+
+// ============================================================================
+// SECTION C: 7-SEGMENT RENDERING
+// ============================================================================
+void drawDigit(int digit, int x, int y, uint16_t color) {
+  if (digit < 0 || digit > 9) return;
+  uint8_t mask = SEGMENT_MASKS[digit];
+  for (int i = 0; i < 7; i++) {
+    if (mask & (1 << i)) {  
+      const auto& seg = SEGMENT_RECTS[i];
+      digitCanvas.fillRect(x + seg.x, y + seg.y, seg.w, seg.h, color);
+    }
+  }
+}
+
+// ============================================================================
+// SECTION D: MAIN DISPLAY RENDERING (WITH SNAKE LAYOUT - 90° ROTATION)
+// ============================================================================
+void updateHardwareBuffer() {
+  uint16_t white = COLOR_WHITE;
+  
+  if (isLampTest) {
+    display.fillScreen(white);
+    return;
+  }
+  
+  if (isSinglePanelTest) {
+    display.fillScreen(COLOR_BLACK);
+    display.setTextColor(white);
+    display.setTextSize(2);
+    for (int i = 0; i < 15; i++) {
+      display.setCursor((i * 32) + 10, 1);
+      display.print(singlePanelValue);
+    }
+    return;
+  }
+  
+  display.fillScreen(COLOR_BLACK);
+  
+  int panelDigits[15] = {
+    (bA / 100) % 10, (bA / 10) % 10, bA % 10,            // 0, 1, 2
+    (tot / 100) % 10, (tot / 10) % 10, tot % 10,         // 3, 4, 5
+    (bB / 100) % 10, (bB / 10) % 10, bB % 10,            // 6, 7, 8
+    wkt % 10,                                            // 9
+    (ovr / 10) % 10, ovr % 10,                           // 10, 11
+    (tar / 100) % 10, (tar / 10) % 10, tar % 10          // 12, 13, 14
+  };
+  
+  // >>> THE SNAKE WIRING MAP <<<
+  int panelMap[15] = {14, 13, 12, 11, 10, 9, 8, 7, 6, 0, 1, 2, 3, 4, 5};
+  
+  for (int i = 0; i < 15; ++i) {
+    digitCanvas.fillScreen(COLOR_BLACK);
+    drawDigit(panelDigits[i], 0, 0, white);
+    
+    int physX = panelMap[i] * 32;
+    
+    // PROVEN 90-DEGREE CLOCKWISE ROTATION (from working single-panel code)
+    for (int cx = 0; cx < 16; ++cx) {
+      for (int cy = 0; cy < 32; ++cy) {
+        uint16_t color = digitCanvas.getPixel(cx, cy);
+        int x = physX + cy;     // cy becomes x offset
+        int y = 15 - cx;        // cx inverted for y
+        display.drawPixel(x, y, color);
+      }
+    }
+  }
+}
+
+// ============================================================================
+// SECTION E: SCORE UPDATE FUNCTIONS
+// ============================================================================
+void updateScore(String field, int delta) {
+  if (field == "bA") {
+    bA = constrainScore(bA + delta, 0, 999);
+    tot = constrainScore(tot + delta, 0, 999); 
+  }
+  else if (field == "bB") {
+    bB = constrainScore(bB + delta, 0, 999);
+    tot = constrainScore(tot + delta, 0, 999); 
+  }
+  else if (field == "tot") {
+    tot = constrainScore(tot + delta, 0, 999);
+  }
+  else if (field == "wkt") {
+    wkt = constrainScore(wkt + delta, 0, 10); 
+  }
+  else if (field == "ovr") {
+    ovr = constrainScore(ovr + delta, 0, 99);  
+  }
+  else if (field == "tar") {
+    tar = constrainScore(tar + delta, 0, 999);
+  }
+  
+  saveAllScores();      
+  refreshNeeded = true; 
+}
+
+void batterOut(String batter) {
+  if (batter == "bA") bA = 0;
+  else if (batter == "bB") bB = 0;
+  
+  wkt = constrainScore(wkt + 1, 0, 10);
+  
+  saveAllScores();
+  refreshNeeded = true;
+}
+
+void resetAllScores() {
+  bA = 0; bB = 0; tot = 0; wkt = 0; ovr = 0; tar = 0; brightness = 150;
+  saveAllScores();
+  refreshNeeded = true;
+}
+
+// ============================================================================
+// SECTION F: WIFI & AUTHENTICATION
+// ============================================================================
+void initWiFi() {
+  WiFi.disconnect(true);
+  delay(100);
+  
+  WiFi.mode(WIFI_AP);
+  WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
+  WiFi.softAP(WIFI_SSID, WIFI_PASSWORD);
+}
+
+bool isClientAuthenticated(String clientIP) {
+  if (isUserLoggedIn && clientIP == authenticatedClientIP) return true;
+  return false;
+}
+
+bool isAnyoneAuthenticated() {
+  return isUserLoggedIn;
+}
+
+void handleLogin() {
+  String password = server.arg("password");
+  password.trim(); 
+  String clientIP = server.client().remoteIP().toString();
+  
+  if (isAnyoneAuthenticated() && clientIP != authenticatedClientIP) {
+    String html = R"rawliteral(
+      <!DOCTYPE html>
+      <html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+      <style>body { background: #111; color: #fff; text-align: center; font-family: sans-serif; padding: 20px; }</style></head>
+      <body><h2>SCOREBOARD IN USE</h2><p>Another person is currently using the scoreboard.</p>
+      <button onclick="location.reload()">Try Again</button></body></html>
+    )rawliteral";
+    server.send(200, "text/html", html);
+    return;
+  }
+  
+  if (password.equalsIgnoreCase(WIFI_PASSWORD)) {
+    authenticatedClientIP = clientIP;
+    isUserLoggedIn = true;
+    server.sendHeader("Location", "/", true);
+    server.send(302, "text/plain", "");
+  } else {
+    String html = R"rawliteral(
+      <!DOCTYPE html>
+      <html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+      <style>body { background: #111; color: #fff; font-family: sans-serif; padding: 20px; text-align: center; } input { padding: 10px; width: 100%; box-sizing: border-box; } button { margin-top: 10px; width: 100%; padding: 10px; background: #333; color: white; }</style></head>
+      <body><h2>🏏 SCOREBOARD</h2><p>Incorrect password. Try again.</p>
+      <form method="GET" action="/auth">
+        <input type="password" name="password" placeholder="Password" required autofocus>
+        <button type="submit">Login</button>
+      </form></body></html>
+    )rawliteral";
+    server.send(200, "text/html", html);
+  }
+}
+
+void handleLoginPage() {
+  String html = R"rawliteral(
+    <!DOCTYPE html>
+    <html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>body { background: #111; color: #fff; font-family: sans-serif; padding: 20px; text-align: center; } input { padding: 10px; width: 100%; box-sizing: border-box; margin: 10px 0;} button { width: 100%; padding: 15px; background: #333; color: white; font-weight: bold; cursor: pointer;}</style></head>
+    <body><h2>🏏 SCOREBOARD</h2><p>Enter web password</p>
+    <form method="GET" action="/auth">
+      <input type="password" name="password" placeholder="Password" required autofocus>
+      <button type="submit">Login</button>
+    </form></body></html>
+  )rawliteral";
+  server.send(200, "text/html", html);
+}
+
+void logoutClient() {
+  authenticatedClientIP = "";
+  isUserLoggedIn = false;
+}
+
+// ============================================================================
+// SECTION G: WEB SERVER ROUTES & HANDLERS
+// ============================================================================
+void handleRoot() {
+  String clientIP = server.client().remoteIP().toString();
+  if (!isClientAuthenticated(clientIP)) {
+    server.sendHeader("Location", "/login", true);
+    server.send(302, "text/plain", "");
+    return;
+  }
+  
+  String html = R"rawliteral(
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+      <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: 'Arial', sans-serif; background: #111; color: #eee; padding: 10px; }
+        .header { text-align: center; padding: 15px; background: #222; border-radius: 8px; margin-bottom: 15px; }
+        .header h1 { font-size: 22px; color: #fff; }
+        .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+        .card { background: #222; border: 1px solid #333; padding: 12px; border-radius: 8px; text-align: center; }
+        .score-label { font-size: 11px; color: #888; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 8px; }
+        .score-value { font-family: 'Courier New', monospace; font-size: 48px; color: #0f0; background: #000; padding: 10px; border-radius: 4px; line-height: 1; margin: 8px 0; }
+        .btn-group { display: flex; gap: 4px; margin: 6px 0; }
+        .btn { flex: 1; padding: 10px 5px; font-size: 12px; font-weight: bold; border: 1px solid #555; border-radius: 4px; cursor: pointer; background: #333; color: #fff; transition: 0.2s; }
+        .btn:active { background: #666; }
+        .btn-green { background: #2a5f2a; color: #7f7; }
+        .btn-green:active { background: #3a7f3a; }
+        .btn-blue { background: #2a5f7f; color: #7cf; }
+        .btn-blue:active { background: #3a7f9f; }
+        .btn-red { background: #7f2a2a; color: #f77; }
+        .btn-red:active { background: #9f3a3a; }
+        .btn-orange { background: #7f5f2a; color: #fa7; }
+        .btn-orange:active { background: #9f7f3a; }
+        .btn-purple { background: #5f2a7f; color: #d7f; }
+        .btn-purple:active { background: #7f3a9f; }
+        .btn-cyan { background: #2a7f7f; color: #7ff; }
+        .btn-cyan:active { background: #3a9f9f; }
+        .footer { display: flex; gap: 10px; margin-top: 15px; flex-wrap: wrap; }
+        .footer button { flex: 1; min-width: 80px; padding: 15px; font-size: 14px; font-weight: bold; }
+      </style>
+    </head>
+    <body>
+      <div class="header">
+        <h1>🏏 CRICKET SCOREBOARD</h1>
+        <p style="font-size: 12px; color: #aaa;">Highland CC</p>
+      </div>
+      
+      <div class="grid">
+        <div class="card">
+          <div class="score-label">Batter A</div>
+          <div class="score-value" id="bA">0</div>
+          <div class="btn-group">
+            <button class="btn btn-green" onclick="act('bA', -1)">-1</button>
+            <button class="btn btn-green" onclick="act('bA', 1)">+1</button>
+          </div>
+          <div class="btn-group">
+            <button class="btn btn-green" onclick="act('bA', -4)">-4</button>
+            <button class="btn btn-green" onclick="act('bA', 4)">+4</button>
+          </div>
+          <div class="btn-group">
+            <button class="btn btn-green" onclick="act('bA', -6)">-6</button>
+            <button class="btn btn-green" onclick="act('bA', 6)">+6</button>
+          </div>
+          <button class="btn btn-red" style="width: 100%; margin-top: 6px;" onclick="act('bA', 'out')">OUT</button>
+        </div>
+        
+        <div class="card">
+          <div class="score-label">Total Score</div>
+          <div class="score-value" id="tot">0</div>
+          <div style="color: #888; font-size: 12px; margin: 8px 0;">Extras</div>
+          <div class="btn-group">
+            <button class="btn btn-cyan" onclick="act('tot', -1)">-1</button>
+            <button class="btn btn-cyan" onclick="act('tot', 1)">+1</button>
+          </div>
+          <div class="btn-group">
+            <button class="btn btn-cyan" onclick="act('tot', -4)">-4</button>
+            <button class="btn btn-cyan" onclick="act('tot', 4)">+4</button>
+          </div>
+        </div>
+        
+        <div class="card">
+          <div class="score-label">Batter B</div>
+          <div class="score-value" id="bB">0</div>
+          <div class="btn-group">
+            <button class="btn btn-blue" onclick="act('bB', -1)">-1</button>
+            <button class="btn btn-blue" onclick="act('bB', 1)">+1</button>
+          </div>
+          <div class="btn-group">
+            <button class="btn btn-blue" onclick="act('bB', -4)">-4</button>
+            <button class="btn btn-blue" onclick="act('bB', 4)">+4</button>
+          </div>
+          <div class="btn-group">
+            <button class="btn btn-blue" onclick="act('bB', -6)">-6</button>
+            <button class="btn btn-blue" onclick="act('bB', 6)">+6</button>
+          </div>
+          <button class="btn btn-red" style="width: 100%; margin-top: 6px;" onclick="act('bB', 'out')">OUT</button>
+        </div>
+      </div>
+      
+      <div class="grid" style="margin-top: 15px;">
+        <div class="card">
+          <div class="score-label">Wickets</div>
+          <div class="score-value" id="wkt">0</div>
+          <div class="btn-group">
+            <button class="btn btn-purple" onclick="act('wkt', -1)">-1</button>
+            <button class="btn btn-purple" onclick="act('wkt', 1)">+1</button>
+          </div>
+        </div>
+        
+        <div class="card">
+          <div class="score-label">Overs</div>
+          <div class="score-value" id="ovr">0</div>
+          <div class="btn-group">
+            <button class="btn btn-orange" onclick="act('ovr', -1)">-1</button>
+            <button class="btn btn-orange" onclick="act('ovr', 1)">+1</button>
+          </div>
+        </div>
+        
+        <div class="card">
+          <div class="score-label">Target</div>
+          <div class="score-value" id="tar">0</div>
+          <div class="btn-group">
+            <button class="btn btn-cyan" onclick="act('tar', -1)">-1</button>
+            <button class="btn btn-cyan" onclick="act('tar', 1)">+1</button>
+          </div>
+          <div class="btn-group">
+            <button class="btn btn-cyan" onclick="act('tar', -10)">-10</button>
+            <button class="btn btn-cyan" onclick="act('tar', 10)">+10</button>
+          </div>
+        </div>
+      </div>
+      
+      <div class="footer">
+        <button class="btn btn-orange" onclick="nextInnings()">Next Innings</button>
+        <button class="btn btn-red" onclick="resetConfirm()">Reset</button>
+        <button class="btn" style="background: #333;">
+          <a href="/debug" style="color: #fff; text-decoration: none; display: block;">Debug</a>
+        </button>
+        <button class="btn" style="background: #555;" onclick="logout()">Logout</button>
+      </div>
+      
+      <script>
+        function act(field, value) {
+          if (value === 'out') {
+            fetch(`/api?action=out&batter=${field}`).then(r => r.json()).then(updateUI);
+          } else {
+            fetch(`/api?action=update&field=${field}&value=${value}`).then(r => r.json()).then(updateUI);
+          }
+        }
+        
+        function updateUI(data) {
+          if (data) {
+            document.getElementById('bA').textContent = data.bA;
+            document.getElementById('bB').textContent = data.bB;
+            document.getElementById('tot').textContent = data.tot;
+            document.getElementById('wkt').textContent = data.wkt;
+            document.getElementById('ovr').textContent = data.ovr;
+            document.getElementById('tar').textContent = data.tar;
+          }
+        }
+        
+        function nextInnings() {
+          fetch('/api?action=nextInnings').then(r => r.json()).then(updateUI);
+        }
+        
+        function resetConfirm() {
+          if (confirm('🏏 RESET SCOREBOARD?\n\nThis will clear ALL scores.\nAre you sure?')) {
+            fetch('/api?action=reset').then(r => r.json()).then(updateUI);
+          }
+        }
+        
+        function logout() {
+          if (confirm('🏏 LOG OUT?\n\nYou will need to re-enter the password to access the scoreboard again.')) {
+            fetch('/logout').then(() => {
+              location.href = '/login';
+            });
+          }
+        }
+        
+        window.onload = () => { fetch('/api_status').then(r => r.json()).then(updateUI); };
+        setInterval(() => { fetch('/api_status').then(r => r.json()).then(updateUI); }, 2000);
+      </script>
+    </body>
+    </html>
+  )rawliteral";
+  
+  server.send(200, "text/html", html);
+}
+
+void handleAPI() {
+  String clientIP = server.client().remoteIP().toString();
+  if (!isClientAuthenticated(clientIP)) {
+    server.send(403, "application/json", "{\"error\":\"Not authenticated\"}");
+    return;
+  }
+  
+  String action = server.arg("action");
+  
+  if (action == "update") {
+    String field = server.arg("field");
+    int value = server.arg("value").toInt();
+    updateScore(field, value);
+  }
+  else if (action == "out") {
+    String batter = server.arg("batter");
+    batterOut(batter);  
+  }
+  else if (action == "nextInnings") {
+    tar = tot + 1; tot = 0; wkt = 0; ovr = 0; bA = 0; bB = 0;
+    saveAllScores(); refreshNeeded = true;
+  }
+  else if (action == "reset") {
+    resetAllScores();
+  }
+  else if (action == "lamp") {
+    isLampTest = !isLampTest; isSinglePanelTest = false; refreshNeeded = true;
+  }
+  else if (action == "counter") {
+    isSinglePanelTest = !isSinglePanelTest; isLampTest = false; refreshNeeded = true;
+  }
+  else if (action == "counterValue") {
+    int delta = server.arg("delta").toInt();
+    singlePanelValue = (singlePanelValue + delta + 10) % 10;
+    refreshNeeded = true;
+  }
+  else if (action == "brightness") {
+    int val = server.arg("value").toInt();
+    brightness = constrainScore(val, 10, 255);
+    display.setBrightness(brightness);
+    saveAllScores();
+  }
+  
+  String json = "{";
+  json += "\"bA\":" + String(bA) + ",";
+  json += "\"bB\":" + String(bB) + ",";
+  json += "\"tot\":" + String(tot) + ",";
+  json += "\"wkt\":" + String(wkt) + ",";
+  json += "\"ovr\":" + String(ovr) + ",";
+  json += "\"tar\":" + String(tar);
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+void handleAPIStatus() {
+  String clientIP = server.client().remoteIP().toString();
+  if (!isClientAuthenticated(clientIP)) {
+    server.send(403, "application/json", "{\"error\":\"Not authenticated\"}");
+    return;
+  }
+  
+  String json = "{";
+  json += "\"bA\":" + String(bA) + ",";
+  json += "\"bB\":" + String(bB) + ",";
+  json += "\"tot\":" + String(tot) + ",";
+  json += "\"wkt\":" + String(wkt) + ",";
+  json += "\"ovr\":" + String(ovr) + ",";
+  json += "\"tar\":" + String(tar);
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+void handleDebug() {
+  String clientIP = server.client().remoteIP().toString();
+  if (!isClientAuthenticated(clientIP)) {
+    server.send(403, "application/json", "{\"error\":\"Not authenticated\"}");
+    return;
+  }
+  
+  String html = R"rawliteral(
+    <!DOCTYPE html>
+    <html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>body { background: #000; color: #0f0; font-family: 'Courier New', monospace; padding: 20px; } h1 { text-align: center; color: #fff; margin-bottom: 30px; } .section { background: #111; border: 1px solid #0f0; padding: 15px; margin: 15px 0; border-radius: 4px; } .section h2 { color: #0f0; font-size: 14px; margin-bottom: 10px; text-transform: uppercase; } button { width: 100%; padding: 15px; margin: 8px 0; background: #222; color: #0f0; border: 1px solid #0f0; font-size: 14px; font-weight: bold; cursor: pointer; } button:active { background: #0f0; color: #000; } button.active { background: #0f0; color: #000; } input[type="range"] { width: 100%; height: 8px; } .info { background: #1a1a1a; padding: 10px; margin-top: 10px; border-left: 2px solid #0f0; } .info-row { display: flex; justify-content: space-between; padding: 4px 0; } .back-button { background: #f00; color: #fff; border-color: #f00; margin-top: 20px; }</style></head>
+    <body><h1>⚙️  DIAGNOSTICS</h1>
+      <div class="section"><h2>Panel Test</h2><button id="lampBtn" onclick="toggleLamp()">ENABLE LAMP TEST</button></div>
+      <div class="section"><h2>Counter Test</h2><button id="counterBtn" onclick="toggleCounter()">ENABLE COUNTER TEST</button><div style="display: flex; gap: 10px; margin-top: 10px;"><button style="flex: 1;" onclick="counterValue(-1)">- 1</button><div id="counterValue" style="flex: 2; text-align: center; font-size: 48px; line-height: 1;">0</div><button style="flex: 1;" onclick="counterValue(1)">+ 1</button></div></div>
+      <div class="section"><h2>Brightness</h2><input type="range" id="brightnessSlider" min="10" max="255" value="150" oninput="setBrightness(this.value)"><div class="info"><div class="info-row"><span>Current:</span><span id="brightnessValue">150</span></div></div></div>
+      <button class="back-button" onclick="location.href='/'">← BACK TO SCOREBOARD</button>
+      <script>
+        function toggleLamp() { fetch('/api?action=lamp').then(r => r.json()); document.getElementById('lampBtn').classList.toggle('active'); }
+        function toggleCounter() { fetch('/api?action=counter').then(r => r.json()); document.getElementById('counterBtn').classList.toggle('active'); }
+        function counterValue(delta) { fetch(`/api?action=counterValue&delta=${delta}`).then(r => r.json()); }
+        function setBrightness(val) { document.getElementById('brightnessValue').textContent = val; fetch(`/api?action=brightness&value=${val}`); }
+      </script>
+    </body></html>
+  )rawliteral";
+  server.send(200, "text/html", html);
+}
+
+void handleLogout() {
+  String clientIP = server.client().remoteIP().toString();
+  if (isClientAuthenticated(clientIP)) logoutClient();
+  server.send(200, "text/plain", "Logged out");
+}
+
+void handleNotFound() {
+  server.sendHeader("Location", "/login", true);
+  server.send(302, "text/plain", "");
+}
+
+// ============================================================================
+// SECTION H: SETUP & LOOP 
+// ============================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  
+  initStorage();
+  
+  // >>> THE CRITICAL STABILITY FIXES <<<
+  display.begin(4);  
+  
+  // FIX 1: Fast update true allows rapid color mixing, preventing PWM tearing
+  display.setFastUpdate(true); 
+  
+  // FIX 2: Mux Delay lowered to prevent loop choking
+  display.setMuxDelay(10, 10, 10, 10, 10); 
+  
+  display.setMuxPattern(BINARY);
+  display.setScanPattern(ZAGZIG);
+  display.setRotation(0);
+  display.setBrightness(brightness);
+  display.clearDisplay();
+  
+  initWiFi();
+  
+  server.on("/", handleRoot);                    
+  server.on("/login", HTTP_GET, handleLoginPage); 
+  server.on("/auth", HTTP_GET, handleLogin); // Handles GET submission   
+  server.on("/logout", handleLogout);           
+  server.on("/api", handleAPI);                 
+  server.on("/api_status", handleAPIStatus);    
+  server.on("/debug", handleDebug);             
+  server.onNotFound(handleNotFound);             
+  
+  server.begin();
+  updateHardwareBuffer();
+}
+
+void loop() {
+  server.handleClient();
+  
+  if (refreshNeeded) {
+    updateHardwareBuffer();
+    refreshNeeded = false;
+  }
+  
+  // FIX 3: LATCH TIMING lowered to 70 to speed up the loop and blend colors into solid white
+  display.display(70);
+  
+  delay(1);
+  yield();
+}
